@@ -1,3 +1,4 @@
+
 const nodemailer = require("nodemailer");
 
 function createTransport() {
@@ -8,11 +9,13 @@ function createTransport() {
     "SMTP_PASS"
   ];
 
-  const missing = required.filter(key => !process.env[key]);
+  const missing = required.filter(
+    key => !process.env[key]
+  );
 
   if (missing.length) {
     throw new Error(
-      `Missing SMTP configuration: ${missing.join(", ")}`
+      `Missing SMTP settings: ${missing.join(", ")}`
     );
   }
 
@@ -30,15 +33,4 @@ function createTransport() {
   });
 }
 
-function getPublicUrl() {
-  return (
-    process.env.PUBLIC_URL ||
-    process.env.RENDER_EXTERNAL_URL ||
-    "http://localhost:3000"
-  ).replace(/\/$/, "");
-}
-
-module.exports = {
-  createTransport,
-  getPublicUrl
-};
+module.exports = { createTransport };

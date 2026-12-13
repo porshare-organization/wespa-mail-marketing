@@ -37,6 +37,7 @@ app.use("/api/auth", require("./routes/auth"));
 
 const authenticateToken = require("./middleware/auth");
 const campaignsRouter = require("./routes/campaigns");
+const campaignsWorker = require("./routes/campaigns");
 
 // Unsubscribe (public endpoint)
 app.use("/api/unsubscribe", require("./routes/unsubscribe"));

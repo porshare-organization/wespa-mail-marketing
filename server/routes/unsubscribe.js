@@ -6,21 +6,26 @@ const pool = require("../db");
 const router = express.Router();
 
 async function unsubscribe(req, res) {
-  try {
-    const token = req.query.token || req.body?.token;
+  const token = req.query.token || req.body?.token;
 
+  try {
     if (!token) {
       return res.status(400).send("Missing unsubscribe token.");
     }
 
-    const payload = jwt.verify(token, process.env.JWT_SECRET);
+    const payload = jwt.verify(
+      token,
+      process.env.JWT_SECRET
+    );
 
-    if (payload.type !== "unsubscribe" || !payload.email) {
+    if (
+      payload.type !== "unsubscribe" ||
+      typeof payload.email !== "string"
+    ) {
       return res.status(400).send("Invalid unsubscribe token.");
     }
 
     const email = payload.email.toLowerCase();
-
     const client = await pool.connect();
 
     try {
@@ -54,8 +59,8 @@ async function unsubscribe(req, res) {
 
       await client.query("COMMIT");
 
-      res.status(200).send(
-        "You have successfully unsubscribed from Wespa Mail Marketing."
+      return res.send(
+        "You have successfully unsubscribed."
       );
     } catch (error) {
       await client.query("ROLLBACK");
@@ -64,11 +69,13 @@ async function unsubscribe(req, res) {
       client.release();
     }
   } catch (error) {
-    res.status(400).send("Unable to process unsubscribe request.");
+    return res.status(400).send(
+      "Unable to process unsubscribe request."
+    );
   }
 }
 
 router.get("/", unsubscribe);
-router.post("/", unsubscribe);
+router.post("/", express.urlencoded({ extended: false }), unsubscribe);
 
 module.exports = router;
