@@ -1,0 +1,45 @@
+{
+  "name": "wespa-mail-marketing",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "dev": "vite",
+    "build": "vite build",
+    "start": "node server/index.js",
+    "server": "node server/index.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/porshare-organization/wespa-mail-marketing.git"
+  },
+  "keywords": [],
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/porshare-organization/wespa-mail-marketing/issues"
+  },
+  "homepage": "https://github.com/porshare-organization/wespa-mail-marketing#readme",
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "bullmq": "^6.7.14",
+    "cors": "^2.8.6",
+    "csv-parse": "^7.0.3",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.6",
+    "helmet": "^9.0.0",
+    "ioredis": "^6.1.1",
+    "jsonwebtoken": "^9.0.3",
+    "lucide-react": "^1.91.0",
+    "multer": "^2.5.0",
+    "nodemailer": "^10.6.6",
+    "pg": "^8.23.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^6.3.1",
+    "vite": "^8.4.2"
+  }
+}
