@@ -39,8 +39,21 @@ router.get("/", async (req, res) => {
 
     res.json({ campaigns: result.rows });
   } catch (error) {
-    console.error(error);
-    res.status(500).json({ error: "Could not load campaigns." });
+    await client.query("ROLLBACK").catch(() => {});
+
+    console.error("CAMPAIGN QUEUE FAILURE:", {
+      message: error.message,
+      code: error.code,
+      detail: error.detail,
+      constraint: error.constraint
+    });
+
+    res.status(500).json({
+      error: "Campaign queue failed.",
+      diagnostic: error.message
+    });
+  } finally {
+    client.release();
   }
 });
 
