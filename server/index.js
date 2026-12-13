@@ -9,16 +9,25 @@ const fs = require("fs");
 
 const pool = require("./db");
 const authenticateToken = require("./middleware/auth");
+const campaignsRouter = require("./routes/campaigns");
 
 const app = express();
 
-// Prevent duplicate worker startup.
+// =====================================
+// APPLICATION STATE
+// =====================================
+
 let workerStarted = false;
 let shuttingDown = false;
+let shutdownPromise = null;
+
+const PORT = Number(process.env.PORT) || 3000;
 
 // =====================================
 // SECURITY
 // =====================================
+
+app.disable("x-powered-by");
 
 app.use(
   helmet({
@@ -53,19 +62,17 @@ app.use(express.json({ limit: "1mb" }));
 // Authentication
 app.use("/api/auth", require("./routes/auth"));
 
-// Unsubscribe (public)
+// Public unsubscribe
 app.use("/api/unsubscribe", require("./routes/unsubscribe"));
 
-// Campaign routes
-const campaignsRouter = require("./routes/campaigns");
-
+// Protected campaigns
 app.use(
   "/api/campaigns",
   authenticateToken,
   campaignsRouter
 );
 
-// Contacts (protected)
+// Protected contacts
 app.use(
   "/api/contacts",
   authenticateToken,
@@ -77,10 +84,11 @@ app.use(
 // =====================================
 
 app.get("/api/health", (req, res) => {
-  res.json({
+  res.status(200).json({
     status: "online",
     application: "Wespa Mail Marketing",
-    worker: workerStarted ? "started" : "not_started"
+    worker: workerStarted ? "started" : "not_started",
+    shuttingDown
   });
 });
 
@@ -90,7 +98,9 @@ app.get("/api/health", (req, res) => {
 
 app.get("/api/health/db", async (req, res) => {
   try {
-    const result = await pool.query("SELECT NOW() AS time");
+    const result = await pool.query(
+      "SELECT NOW() AS time"
+    );
 
     res.json({
       status: "connected",
@@ -99,7 +109,10 @@ app.get("/api/health/db", async (req, res) => {
     });
 
   } catch (error) {
-    console.error("Database health error:", error.message);
+    console.error("Database health error:", {
+      message: error.message,
+      code: error.code
+    });
 
     res.status(503).json({
       status: "disconnected",
@@ -121,7 +134,7 @@ app.get(
         SELECT column_name, data_type, is_nullable
         FROM information_schema.columns
         WHERE table_schema = 'public'
-        AND table_name = 'contacts'
+          AND table_name = 'contacts'
         ORDER BY ordinal_position
       `);
 
@@ -129,7 +142,7 @@ app.get(
         SELECT indexname, indexdef
         FROM pg_indexes
         WHERE schemaname = 'public'
-        AND tablename = 'contacts'
+          AND tablename = 'contacts'
       `);
 
       res.json({
@@ -139,7 +152,7 @@ app.get(
       });
 
     } catch (error) {
-      console.error("Schema error:", error.message);
+      console.error("Schema inspection error:", error.message);
 
       res.status(500).json({
         error: "Could not inspect contacts table"
@@ -185,7 +198,10 @@ if (fs.existsSync(indexFile)) {
 // =====================================
 
 app.use((err, req, res, next) => {
-  console.error("Server error:", err.message);
+  console.error("Server error:", {
+    message: err.message,
+    code: err.code
+  });
 
   if (res.headersSent) {
     return next(err);
@@ -197,30 +213,28 @@ app.use((err, req, res, next) => {
 });
 
 // =====================================
-// START SERVER
+// START CAMPAIGN WORKER
 // =====================================
 
-const PORT = process.env.PORT || 3000;
+function startCampaignWorker() {
+  if (workerStarted || shuttingDown) {
+    return;
+  }
 
-const server = app.listen(PORT, "0.0.0.0", async () => {
-  console.log(`Wespa API running on port ${PORT}`);
-
-  // Start campaign worker only once.
-  if (workerStarted) return;
+  if (typeof campaignsRouter.startWorker !== "function") {
+    console.error(
+      "Campaign worker unavailable: startWorker() is not exported."
+    );
+    return;
+  }
 
   try {
-    if (typeof campaignsRouter.startWorker !== "function") {
-      console.warn(
-        "Campaign worker startup skipped: startWorker() is not exported."
-      );
-      return;
-    }
-
-    await campaignsRouter.startWorker();
+    campaignsRouter.startWorker();
 
     workerStarted = true;
 
-    console.log("Wespa campaign worker started.");
+    // startWorker() in campaigns.js logs its own startup message.
+    // Do not log another startup message here.
 
   } catch (error) {
     console.error(
@@ -228,50 +242,100 @@ const server = app.listen(PORT, "0.0.0.0", async () => {
       error.message
     );
   }
+}
+
+// =====================================
+// START HTTP SERVER
+// =====================================
+
+const server = app.listen(PORT, "0.0.0.0", () => {
+  console.log(`Wespa API running on port ${PORT}`);
+
+  campaignsRouter.startWorker();
+});
+
+server.on("error", (error) => {
+  console.error("HTTP server error:", error.message);
+
+  process.exitCode = 1;
 });
 
 // =====================================
 // GRACEFUL SHUTDOWN
 // =====================================
 
-async function shutdown(signal) {
-  if (shuttingDown) return;
+function shutdown(signal) {
+  if (shutdownPromise) {
+    return shutdownPromise;
+  }
 
   shuttingDown = true;
 
   console.log(`${signal} received. Shutting down Wespa...`);
 
-  // Allow the server to stop accepting new requests.
-  server.close(async (serverError) => {
-    if (serverError) {
-      console.error("HTTP shutdown error:", serverError.message);
-    }
-
+  shutdownPromise = (async () => {
     try {
-      // Close the campaign worker if supported.
+      // Stop accepting new HTTP connections.
+      await new Promise((resolve, reject) => {
+        server.close((error) => {
+          if (error) {
+            reject(error);
+          } else {
+            resolve();
+          }
+        });
+      });
+
+      console.log("HTTP server stopped.");
+
+      // Stop campaign processing before closing PostgreSQL.
       if (typeof campaignsRouter.stopWorker === "function") {
         await campaignsRouter.stopWorker();
       }
 
-      // Close PostgreSQL pool.
+      workerStarted = false;
+
+      console.log("Campaign worker stopped.");
+
+      // Close SMTP connections.
+      const mailModule = require("./mail");
+
+      if (typeof mailModule.closeTransport === "function") {
+        mailModule.closeTransport();
+      }
+
+      // Close PostgreSQL last.
       await pool.end();
+
+      console.log("PostgreSQL connections closed.");
 
       console.log("Wespa shutdown completed.");
 
-      process.exit(0);
+      process.exitCode = 0;
 
     } catch (error) {
-      console.error("Shutdown error:", error.message);
-      process.exit(1);
-    }
-  });
+      console.error("Shutdown failure:", error.message);
 
-  // Prevent hanging indefinitely during shutdown.
-  setTimeout(() => {
-    console.error("Shutdown timeout. Forcing exit.");
-    process.exit(1);
-  }, 10000).unref();
+      process.exitCode = 1;
+    }
+  })();
+
+  return shutdownPromise;
 }
 
-process.on("SIGTERM", () => shutdown("SIGTERM"));
-process.on("SIGINT", () => shutdown("SIGINT"));
+// =====================================
+// PROCESS SIGNALS
+// =====================================
+
+process.on("SIGTERM", () => {
+  shutdown("SIGTERM");
+});
+
+process.on("SIGINT", () => {
+  shutdown("SIGINT");
+});
+
+process.on("unhandledRejection", (reason) => {
+  console.error("Unhandled promise rejection:", reason);
+});
+
