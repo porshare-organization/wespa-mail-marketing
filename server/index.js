@@ -36,8 +36,19 @@ app.use(express.json({ limit: "1mb" }));
 app.use("/api/auth", require("./routes/auth"));
 
 const authenticateToken = require("./middleware/auth");
+const campaignsRouter = require("./routes/campaigns");
 
-// Contacts
+// Unsubscribe (public endpoint)
+app.use("/api/unsubscribe", require("./routes/unsubscribe"));
+
+// Campaigns (protected)
+app.use(
+  "/api/campaigns",
+  authenticateToken,
+  campaignsRouter
+);
+
+// Contacts (protected)
 app.use("/api/contacts", authenticateToken, require("./contacts"));
 
 // Health check
