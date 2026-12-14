@@ -7,7 +7,10 @@ const pool = require("./db");
 
 const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-// CSV upload configuration
+// =====================================
+// CSV UPLOAD CONFIGURATION
+// =====================================
+
 const upload = multer({
     storage: multer.memoryStorage(),
     limits: {
@@ -31,11 +34,15 @@ function csvUpload(req, res, next) {
                     : error.message
             });
         }
+
         next();
     });
 }
 
+// =====================================
 // BULK CSV CONTACT IMPORT
+// =====================================
+
 router.post("/import", csvUpload, async (req, res) => {
     if (!req.file) {
         return res.status(400).json({
@@ -83,7 +90,6 @@ router.post("/import", csvUpload, async (req, res) => {
         const row = index + 2;
         const email = (record.email || "").trim().toLowerCase();
 
-        // Accept first_name, username, or name
         const firstName = (
             record.first_name ||
             record.username ||
@@ -168,7 +174,6 @@ router.post("/import", csvUpload, async (req, res) => {
         client = await pool.connect();
         await client.query("BEGIN");
 
-        // Insert contacts in batches of 500
         for (let i = 0; i < valid.length; i += 500) {
             const batch = valid.slice(i, i + 500);
             const values = [];
@@ -236,60 +241,72 @@ router.post("/import", csvUpload, async (req, res) => {
     }
 });
 
+// =====================================
 // ADD A SINGLE CONTACT
+// First name and email only
+// =====================================
+
 router.post("/", async (req, res) => {
     try {
-        const { email, first_name, last_name, company } = req.body;
+        const { first_name, email } = req.body;
 
         if (
+            typeof first_name !== "string" ||
+            !first_name.trim() ||
             typeof email !== "string" ||
             !emailRegex.test(email.trim()) ||
             email.trim().length > 255
         ) {
             return res.status(400).json({
-                error: "A valid email address is required"
+                error: "First name and valid email are required."
             });
         }
 
         const result = await pool.query(
             `INSERT INTO contacts
-             (email, first_name, last_name, company)
-             VALUES ($1, $2, $3, $4)
+             (first_name, email)
+             VALUES ($1, $2)
              ON CONFLICT (LOWER(email)) DO NOTHING
              RETURNING *`,
             [
-                email.trim().toLowerCase(),
-                first_name || null,
-                last_name || null,
-                company || null
+                first_name.trim(),
+                email.trim().toLowerCase()
             ]
         );
 
         if (!result.rows.length) {
             return res.status(409).json({
-                error: "Contact already exists"
+                error: "This email already exists."
             });
         }
 
-        res.status(201).json({
-            message: "Contact created successfully",
+        return res.status(201).json({
+            message: "Contact added successfully.",
             contact: result.rows[0]
         });
 
     } catch (error) {
-        console.error("Contact creation error:", error.message);
-        res.status(500).json({
-            error: "Could not create contact"
+        console.error("Add contact error:", error.message);
+
+        return res.status(500).json({
+            error: "Could not add contact."
         });
     }
 });
 
+// =====================================
 // LIST CONTACTS
+// =====================================
+
 router.get("/", async (req, res) => {
     try {
         const page = Math.max(1, parseInt(req.query.page) || 1);
-        const limit = Math.min(100, Math.max(1,
-            parseInt(req.query.limit) || 25));
+
+        const limit = Math.min(
+            100,
+            Math.max(1, parseInt(req.query.limit) || 25)
+        );
+
         const offset = (page - 1) * limit;
 
         const result = await pool.query(
@@ -307,6 +324,7 @@ router.get("/", async (req, res) => {
 
     } catch (error) {
         console.error("Contact listing error:", error.message);
+
         res.status(500).json({
             error: "Could not retrieve contacts"
         });
