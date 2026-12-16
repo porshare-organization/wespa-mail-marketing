@@ -242,21 +242,22 @@ async function startCampaignWorker() {
   }
 }
 
+
 // =====================================
 // START HTTP SERVER
 // =====================================
 
-const server = app.listen(PORT, "0.0.0.0", () => {
+const server = app.listen(PORT, "0.0.0.0", async () => {
   console.log(`Wespa API running on port ${PORT}`);
 
-  campaignsRouter.startWorker();
+  await startCampaignWorker();
 });
 
 server.on("error", (error) => {
   console.error("HTTP server error:", error.message);
-
   process.exitCode = 1;
 });
+
 
 // =====================================
 // GRACEFUL SHUTDOWN
