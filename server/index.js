@@ -213,34 +213,32 @@ app.use((err, req, res, next) => {
 });
 
 // =====================================
+
+// =====================================
 // START CAMPAIGN WORKER
 // =====================================
 
-function startCampaignWorker() {
+async function startCampaignWorker() {
   if (workerStarted || shuttingDown) {
     return;
   }
 
   if (typeof campaignsRouter.startWorker !== "function") {
-    console.error(
-      "Campaign worker unavailable: startWorker() is not exported."
-    );
+    console.error("Campaign worker unavailable: startWorker() is not exported.");
     return;
   }
 
   try {
-    campaignsRouter.startWorker();
-
+    await campaignsRouter.startWorker();
     workerStarted = true;
-
-    // startWorker() in campaigns.js logs its own startup message.
-    // Do not log another startup message here.
-
+    console.log("Campaign worker initialized successfully.");
   } catch (error) {
-    console.error(
-      "Campaign worker startup failed:",
-      error.message
-    );
+    workerStarted = false;
+
+    console.error("Campaign worker startup failed:", {
+      message: error.message,
+      code: error.code
+    });
   }
 }
 
