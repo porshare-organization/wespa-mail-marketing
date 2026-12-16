@@ -284,43 +284,145 @@ router.post("/:id/send", async (req, res) => {
       });
     }
 
-    // Only contacts with documented subscription consent.
-    await client.query(
-      `INSERT INTO campaign_recipients
-       (campaign_id, contact_id)
-       SELECT $1, c.id
-       FROM contacts c
-       WHERE c.consent_status = 'subscribed'
-         AND c.consent_source IS NOT NULL
-         AND c.consented_at IS NOT NULL
-         AND NOT EXISTS (
-           SELECT 1
-           FROM suppressions s
-           WHERE LOWER(s.email) = LOWER(c.email)
-         )
-       ON CONFLICT (campaign_id, contact_id)
-       DO NOTHING`,
-      [id]
+    // Recipient selection:
+    // - If req.body.emails is omitted, use all eligible subscribed contacts.
+    // - If provided, only the listed existing contacts are considered.
+    // Every selected address must have documented consent and not be suppressed.
+    const hasCustomRecipients = Object.prototype.hasOwnProperty.call(
+      req.body || {},
+      "emails"
     );
 
-    // Retry previously failed recipients only if still eligible.
-    await client.query(
-      `UPDATE campaign_recipients r
-       SET status = 'pending'
-       FROM contacts c
-       WHERE r.campaign_id = $1
-         AND r.contact_id = c.id
-         AND r.status = 'failed'
-         AND c.consent_status = 'subscribed'
-         AND c.consent_source IS NOT NULL
-         AND c.consented_at IS NOT NULL
-         AND NOT EXISTS (
-           SELECT 1
-           FROM suppressions s
-           WHERE LOWER(s.email) = LOWER(c.email)
-         )`,
-      [id]
-    );
+    let selectedEmails = null;
+
+    if (hasCustomRecipients) {
+      if (!Array.isArray(req.body.emails) || req.body.emails.length === 0) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+        return res.status(400).json({
+          error: "Enter at least one recipient email address."
+        });
+      }
+
+      if (req.body.emails.length > 1000) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+        return res.status(400).json({
+          error: "You can select a maximum of 1,000 recipient addresses per campaign."
+        });
+      }
+
+      const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+      selectedEmails = [...new Set(req.body.emails.map(value =>
+        typeof value === "string" ? value.trim().toLowerCase() : ""
+      ))];
+
+      if (selectedEmails.some(value => !emailPattern.test(value))) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+        return res.status(400).json({
+          error: "One or more email addresses are invalid."
+        });
+      }
+
+      const eligibleResult = await client.query(
+        `SELECT LOWER(c.email) AS email
+         FROM contacts c
+         WHERE LOWER(c.email) = ANY($1::text[])
+           AND c.consent_status = 'subscribed'
+           AND c.consent_source IS NOT NULL
+           AND c.consented_at IS NOT NULL
+           AND NOT EXISTS (
+             SELECT 1
+             FROM suppressions s
+             WHERE LOWER(s.email) = LOWER(c.email)
+           )`,
+        [selectedEmails]
+      );
+
+      const eligibleEmails = new Set(eligibleResult.rows.map(row => row.email));
+      const rejectedEmails = selectedEmails.filter(value => !eligibleEmails.has(value));
+
+      if (rejectedEmails.length) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+        return res.status(400).json({
+          error: "These addresses are not eligible subscribed contacts (missing documented consent or suppressed): " + rejectedEmails.join(", ")
+        });
+      }
+
+      await client.query(
+        `INSERT INTO campaign_recipients (campaign_id, contact_id)
+         SELECT $1, c.id
+         FROM contacts c
+         WHERE LOWER(c.email) = ANY($2::text[])
+           AND c.consent_status = 'subscribed'
+           AND c.consent_source IS NOT NULL
+           AND c.consented_at IS NOT NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM suppressions s
+             WHERE LOWER(s.email) = LOWER(c.email)
+           )
+         ON CONFLICT (campaign_id, contact_id) DO NOTHING`,
+        [id, selectedEmails]
+      );
+
+      // Retry failed recipients only from the addresses selected this time.
+      await client.query(
+        `UPDATE campaign_recipients r
+         SET status = 'pending'
+         FROM contacts c
+         WHERE r.campaign_id = $1
+           AND r.contact_id = c.id
+           AND r.status = 'failed'
+           AND LOWER(c.email) = ANY($2::text[])
+           AND c.consent_status = 'subscribed'
+           AND c.consent_source IS NOT NULL
+           AND c.consented_at IS NOT NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM suppressions s
+             WHERE LOWER(s.email) = LOWER(c.email)
+           )`,
+        [id, selectedEmails]
+      );
+    } else {
+      // Default behavior remains: send to all eligible subscribed contacts.
+      await client.query(
+        `INSERT INTO campaign_recipients
+         (campaign_id, contact_id)
+         SELECT $1, c.id
+         FROM contacts c
+         WHERE c.consent_status = 'subscribed'
+           AND c.consent_source IS NOT NULL
+           AND c.consented_at IS NOT NULL
+           AND NOT EXISTS (
+             SELECT 1
+             FROM suppressions s
+             WHERE LOWER(s.email) = LOWER(c.email)
+           )
+         ON CONFLICT (campaign_id, contact_id)
+         DO NOTHING`,
+        [id]
+      );
+
+      await client.query(
+        `UPDATE campaign_recipients r
+         SET status = 'pending'
+         FROM contacts c
+         WHERE r.campaign_id = $1
+           AND r.contact_id = c.id
+           AND r.status = 'failed'
+           AND c.consent_status = 'subscribed'
+           AND c.consent_source IS NOT NULL
+           AND c.consented_at IS NOT NULL
+           AND NOT EXISTS (
+             SELECT 1
+             FROM suppressions s
+             WHERE LOWER(s.email) = LOWER(c.email)
+           )`,
+        [id]
+      );
+    }
 
     const count = await client.query(
       `SELECT COUNT(*)::int AS total
