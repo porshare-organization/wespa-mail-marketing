@@ -2,6 +2,7 @@
 const express = require("express");
 const jwt = require("jsonwebtoken");
 const pool = require("../db");
+
 const {
   createTransport,
   closeTransport
@@ -16,7 +17,9 @@ const PUBLIC_URL = (
 ).replace(/\/$/, "");
 
 const WORKER_INTERVAL = 5000;
-const MAX_SEND_ATTEMPTS = 3;
+
+// A stable lock ID shared by all Render instances of this application.
+const WORKER_LOCK_ID = 81234567;
 
 let workerRunning = false;
 let workerStarted = false;
@@ -24,14 +27,11 @@ let workerStopping = false;
 let workerTimer = null;
 let transporter = null;
 
-// =====================================
-// HELPERS
-// =====================================
-
 function logError(label, error) {
   console.error(label, {
     message: error.message,
-    code: error.code || null
+    code: error.code || null,
+    command: error.command || null
   });
 }
 
@@ -69,9 +69,7 @@ function validateId(id) {
   return /^\d+$/.test(id);
 }
 
-// =====================================
 // LIST CAMPAIGNS
-// =====================================
 
 router.get("/", async (req, res) => {
   try {
@@ -79,41 +77,29 @@ router.get("/", async (req, res) => {
       SELECT
         c.*,
         COUNT(r.id)::int AS recipients,
-
         COUNT(r.id) FILTER (
           WHERE r.status = 'sent'
         )::int AS sent,
-
         COUNT(r.id) FILTER (
           WHERE r.status = 'failed'
         )::int AS failed,
-
         COUNT(r.id) FILTER (
           WHERE r.status = 'pending'
         )::int AS pending,
-
         COUNT(r.id) FILTER (
           WHERE r.status = 'queued'
         )::int AS processing,
-
         COUNT(r.id) FILTER (
           WHERE r.status = 'unsubscribed'
         )::int AS unsubscribed
-
       FROM campaigns c
-
       LEFT JOIN campaign_recipients r
         ON r.campaign_id = c.id
-
       GROUP BY c.id
-
       ORDER BY c.created_at DESC
     `);
 
-    res.json({
-      campaigns: result.rows
-    });
-
+    res.json({ campaigns: result.rows });
   } catch (error) {
     logError("Campaign listing error:", error);
 
@@ -123,9 +109,7 @@ router.get("/", async (req, res) => {
   }
 });
 
-// =====================================
 // CREATE CAMPAIGN
-// =====================================
 
 router.post("/", async (req, res) => {
   try {
@@ -169,7 +153,6 @@ router.post("/", async (req, res) => {
       message: "Campaign created successfully.",
       campaign: result.rows[0]
     });
-
   } catch (error) {
     logError("Create campaign error:", error);
 
@@ -179,9 +162,7 @@ router.post("/", async (req, res) => {
   }
 });
 
-// =====================================
 // GET CAMPAIGN
-// =====================================
 
 router.get("/:id", async (req, res) => {
   if (!validateId(req.params.id)) {
@@ -202,10 +183,7 @@ router.get("/:id", async (req, res) => {
       });
     }
 
-    res.json({
-      campaign: result.rows[0]
-    });
-
+    res.json({ campaign: result.rows[0] });
   } catch (error) {
     logError("Get campaign error:", error);
 
@@ -215,9 +193,7 @@ router.get("/:id", async (req, res) => {
   }
 });
 
-// =====================================
 // CAMPAIGN STATISTICS
-// =====================================
 
 router.get("/:id/stats", async (req, res) => {
   if (!validateId(req.params.id)) {
@@ -228,9 +204,7 @@ router.get("/:id/stats", async (req, res) => {
 
   try {
     const result = await pool.query(
-      `SELECT
-         status,
-         COUNT(*)::int AS total
+      `SELECT status, COUNT(*)::int AS total
        FROM campaign_recipients
        WHERE campaign_id = $1
        GROUP BY status
@@ -238,10 +212,7 @@ router.get("/:id/stats", async (req, res) => {
       [req.params.id]
     );
 
-    res.json({
-      statistics: result.rows
-    });
-
+    res.json({ statistics: result.rows });
   } catch (error) {
     logError("Campaign statistics error:", error);
 
@@ -251,9 +222,7 @@ router.get("/:id/stats", async (req, res) => {
   }
 });
 
-// =====================================
 // START / SEND CAMPAIGN
-// =====================================
 
 router.post("/:id/send", async (req, res) => {
   const id = req.params.id;
@@ -268,10 +237,8 @@ router.post("/:id/send", async (req, res) => {
   let transactionStarted = false;
 
   try {
-    // Check SMTP connectivity before queueing.
-    const mailer = getTransporter();
-
-    await mailer.verify();
+    // Do not verify SMTP here.
+    // Queueing must not depend on SMTP availability.
 
     client = await pool.connect();
 
@@ -317,7 +284,7 @@ router.post("/:id/send", async (req, res) => {
       });
     }
 
-    // Add only contacts with documented subscription consent.
+    // Only contacts with documented subscription consent.
     await client.query(
       `INSERT INTO campaign_recipients
        (campaign_id, contact_id)
@@ -326,13 +293,11 @@ router.post("/:id/send", async (req, res) => {
        WHERE c.consent_status = 'subscribed'
          AND c.consent_source IS NOT NULL
          AND c.consented_at IS NOT NULL
-
          AND NOT EXISTS (
            SELECT 1
            FROM suppressions s
            WHERE LOWER(s.email) = LOWER(c.email)
          )
-
        ON CONFLICT (campaign_id, contact_id)
        DO NOTHING`,
       [id]
@@ -346,11 +311,9 @@ router.post("/:id/send", async (req, res) => {
        WHERE r.campaign_id = $1
          AND r.contact_id = c.id
          AND r.status = 'failed'
-
          AND c.consent_status = 'subscribed'
          AND c.consent_source IS NOT NULL
          AND c.consented_at IS NOT NULL
-
          AND NOT EXISTS (
            SELECT 1
            FROM suppressions s
@@ -389,15 +352,14 @@ router.post("/:id/send", async (req, res) => {
     await client.query("COMMIT");
     transactionStarted = false;
 
-    // Respond immediately, then start processing.
     res.status(202).json({
-      message: "Campaign sending started.",
+      message: "Campaign queued successfully.",
       campaign_id: id,
       recipients: total,
       status: "queued"
     });
 
-    // Trigger worker immediately.
+    // Start processing without blocking the HTTP response.
     processCampaigns().catch(error => {
       logError("Immediate campaign worker error:", error);
     });
@@ -411,11 +373,9 @@ router.post("/:id/send", async (req, res) => {
 
     if (!res.headersSent) {
       res.status(500).json({
-        error: "Could not start campaign.",
-        diagnostic: error.message
+        error: "Could not start campaign."
       });
     }
-
   } finally {
     if (client) {
       client.release();
@@ -423,9 +383,7 @@ router.post("/:id/send", async (req, res) => {
   }
 });
 
-// =====================================
 // UPDATE RECIPIENT STATUS
-// =====================================
 
 async function updateRecipientStatus(
   recipientId,
@@ -435,22 +393,17 @@ async function updateRecipientStatus(
   await pool.query(
     `UPDATE campaign_recipients
      SET status = $1,
-
          message_id = COALESCE($2, message_id),
-
          sent_at = CASE
            WHEN $1 = 'sent' THEN NOW()
            ELSE sent_at
          END
-
      WHERE id = $3`,
     [status, messageId, recipientId]
   );
 }
 
-// =====================================
 // LOG EMAIL EVENT
-// =====================================
 
 async function logEmailEvent(
   recipientId,
@@ -473,16 +426,12 @@ async function logEmailEvent(
   }
 }
 
-// =====================================
 // COMPLETE CAMPAIGNS
-// =====================================
 
 async function completeCampaigns() {
   await pool.query(
     `UPDATE campaigns cp
-
      SET status = CASE
-
        WHEN EXISTS (
          SELECT 1
          FROM campaign_recipients r
@@ -490,21 +439,15 @@ async function completeCampaigns() {
            AND r.status = 'failed'
        )
        THEN 'failed'
-
        ELSE 'sent'
-
      END,
-
      updated_at = NOW()
-
      WHERE cp.status IN ('queued', 'sending')
-
        AND EXISTS (
          SELECT 1
          FROM campaign_recipients r
          WHERE r.campaign_id = cp.id
        )
-
        AND NOT EXISTS (
          SELECT 1
          FROM campaign_recipients r
@@ -514,9 +457,7 @@ async function completeCampaigns() {
   );
 }
 
-// =====================================
 // PROCESS CAMPAIGNS
-// =====================================
 
 async function processCampaigns() {
   if (workerRunning || workerStopping) {
@@ -525,7 +466,33 @@ async function processCampaigns() {
 
   workerRunning = true;
 
+  let lockClient = null;
+  let lockAcquired = false;
+
   try {
+    // Obtain a session-level PostgreSQL advisory lock.
+    // This prevents two Render instances from processing together.
+    lockClient = await pool.connect();
+
+    const lockResult = await lockClient.query(
+      "SELECT pg_try_advisory_lock($1) AS locked",
+      [WORKER_LOCK_ID]
+    );
+
+    lockAcquired = lockResult.rows[0].locked;
+
+    if (!lockAcquired) {
+      return;
+    }
+
+    // Only the lock owner can recover interrupted queued recipients.
+    // This is safe across instances because the advisory lock is held.
+    await pool.query(
+      `UPDATE campaign_recipients
+       SET status = 'pending'
+       WHERE status = 'queued'`
+    );
+
     const mailer = getTransporter();
 
     while (!workerStopping) {
@@ -545,22 +512,15 @@ async function processCampaigns() {
              cp.subject,
              cp.html_body,
              cp.text_body
-
            FROM campaign_recipients r
-
            JOIN contacts c
              ON c.id = r.contact_id
-
            JOIN campaigns cp
              ON cp.id = r.campaign_id
-
            WHERE r.status = 'pending'
              AND cp.status IN ('queued', 'sending')
-
            ORDER BY r.id
-
            LIMIT 1
-
            FOR UPDATE OF r SKIP LOCKED`
         );
 
@@ -591,7 +551,6 @@ async function processCampaigns() {
         }
 
         throw error;
-
       } finally {
         if (client) {
           client.release();
@@ -605,20 +564,14 @@ async function processCampaigns() {
       // Recheck consent immediately before delivery.
       const eligible = await pool.query(
         `SELECT 1
-
          FROM contacts c
-
          JOIN campaign_recipients r
            ON r.contact_id = c.id
-
          WHERE r.id = $1
-
            AND LOWER(c.email) = LOWER($2)
-
            AND c.consent_status = 'subscribed'
            AND c.consent_source IS NOT NULL
            AND c.consented_at IS NOT NULL
-
            AND NOT EXISTS (
              SELECT 1
              FROM suppressions s
@@ -646,21 +599,16 @@ async function processCampaigns() {
 
         const info = await mailer.sendMail({
           from: process.env.SMTP_FROM || process.env.SMTP_USER,
-
           to: recipient.email,
-
           subject: recipient.subject,
 
           html: `${recipient.html_body}
-
             <hr>
-
             <p>
               <a href="${unsubscribe}">Unsubscribe</a>
             </p>`,
 
           text: `${recipient.text_body || ""}
-
 Unsubscribe: ${unsubscribe}`,
 
           headers: {
@@ -712,13 +660,26 @@ Unsubscribe: ${unsubscribe}`,
     logError("Campaign worker error:", error);
 
   } finally {
+    if (lockClient) {
+      if (lockAcquired) {
+        try {
+          await lockClient.query(
+            "SELECT pg_advisory_unlock($1)",
+            [WORKER_LOCK_ID]
+          );
+        } catch (error) {
+          logError("Worker lock release error:", error);
+        }
+      }
+
+      lockClient.release();
+    }
+
     workerRunning = false;
   }
 }
 
-// =====================================
 // START WORKER
-// =====================================
 
 function startWorker() {
   if (workerStarted) {
@@ -745,9 +706,7 @@ function startWorker() {
   }
 }
 
-// =====================================
 // STOP WORKER
-// =====================================
 
 async function stopWorker() {
   if (!workerStarted) {
@@ -764,9 +723,7 @@ async function stopWorker() {
   }
 
   while (workerRunning) {
-    await new Promise(resolve => {
-      setTimeout(resolve, 100);
-    });
+    await new Promise(resolve => setTimeout(resolve, 100));
   }
 
   closeTransport();
@@ -777,12 +734,9 @@ async function stopWorker() {
   console.log("Wespa campaign worker stopped.");
 }
 
-// =====================================
 // EXPORTS
-// =====================================
 
 module.exports = router;
-
 module.exports.startWorker = startWorker;
 module.exports.stopWorker = stopWorker;
 module.exports.processCampaigns = processCampaigns;
