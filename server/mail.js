@@ -31,8 +31,10 @@ function createTransport() {
     throw new Error("SMTP_HOST cannot be empty.");
   }
 
-  if (!Number.isInteger(port) ||
-      ![465, 587, 2525].includes(port)) {
+  if (
+    !Number.isInteger(port) ||
+    ![465, 587, 2525].includes(port)
+  ) {
     throw new Error("Invalid SMTP port. Use 465, 587 or 2525.");
   }
 
@@ -49,7 +51,6 @@ function createTransport() {
   if (!transporter) {
     transporter = nodemailer.createTransport({
       pool: true,
-
       host,
       port,
       secure,
@@ -59,25 +60,20 @@ function createTransport() {
         pass: process.env.SMTP_PASS
       },
 
-      // Connection management
       connectionTimeout: 20000,
       greetingTimeout: 20000,
       socketTimeout: 60000,
 
-      // SMTP connection pool
       maxConnections: 2,
       maxMessages: 100,
 
-      // STARTTLS for non-465 connections
       requireTLS: !secure,
 
-      // Keep certificate validation enabled
       tls: {
         rejectUnauthorized: true,
         servername: host
       },
 
-      // Avoid unnecessary SMTP extensions
       disableFileAccess: true,
       disableUrlAccess: true
     });
@@ -94,22 +90,12 @@ function createTransport() {
   return transporter;
 }
 
-// =====================================
-// VERIFY SMTP
-// =====================================
-
 async function verifySMTP() {
   const mailer = createTransport();
 
   console.log("Checking Mailcow SMTP connection...");
   console.log("SMTP host:", process.env.SMTP_HOST);
   console.log("SMTP port:", process.env.SMTP_PORT);
-  console.log(
-    "SMTP security:",
-    process.env.SMTP_SECURE === "true"
-      ? "Implicit TLS"
-      : "STARTTLS"
-  );
 
   try {
     await mailer.verify();
@@ -117,7 +103,6 @@ async function verifySMTP() {
     console.log("Mailcow SMTP connection verified.");
 
     return true;
-
   } catch (error) {
     console.error("MAILCOW SMTP CONNECTION FAILED:", {
       message: error.message,
@@ -129,10 +114,6 @@ async function verifySMTP() {
     throw error;
   }
 }
-
-// =====================================
-// CLOSE SMTP
-// =====================================
 
 function closeTransport() {
   if (transporter) {
