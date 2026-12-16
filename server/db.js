@@ -19,15 +19,10 @@ const pool = new Pool({
   max: Number(process.env.DB_POOL_MAX || 10),
 
   idleTimeoutMillis: 30000,
-
   connectionTimeoutMillis: 15000,
-
   keepAlive: true,
-
   keepAliveInitialDelayMillis: 10000,
-
   statement_timeout: 30000,
-
   query_timeout: 35000
 });
 
@@ -35,7 +30,7 @@ pool.on("connect", () => {
   console.log("PostgreSQL connection established.");
 });
 
-pool.on("error", (error) => {
+pool.on("error", error => {
   console.error("PostgreSQL pool error:", {
     message: error.message,
     code: error.code
