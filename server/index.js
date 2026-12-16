@@ -13,19 +13,13 @@ const campaignsRouter = require("./routes/campaigns");
 
 const app = express();
 
-// =====================================
-// APPLICATION STATE
-// =====================================
-
 let workerStarted = false;
 let shuttingDown = false;
 let shutdownPromise = null;
 
 const PORT = Number(process.env.PORT) || 3000;
 
-// =====================================
 // SECURITY
-// =====================================
 
 app.disable("x-powered-by");
 
@@ -55,33 +49,25 @@ app.use(
 
 app.use(express.json({ limit: "1mb" }));
 
-// =====================================
 // ROUTES
-// =====================================
 
-// Authentication
 app.use("/api/auth", require("./routes/auth"));
 
-// Public unsubscribe
 app.use("/api/unsubscribe", require("./routes/unsubscribe"));
 
-// Protected campaigns
 app.use(
   "/api/campaigns",
   authenticateToken,
   campaignsRouter
 );
 
-// Protected contacts
 app.use(
   "/api/contacts",
   authenticateToken,
   require("./contacts")
 );
 
-// =====================================
 // HEALTH CHECK
-// =====================================
 
 app.get("/api/health", (req, res) => {
   res.status(200).json({
@@ -92,22 +78,15 @@ app.get("/api/health", (req, res) => {
   });
 });
 
-// =====================================
-// DATABASE HEALTH
-// =====================================
-
 app.get("/api/health/db", async (req, res) => {
   try {
-    const result = await pool.query(
-      "SELECT NOW() AS time"
-    );
+    const result = await pool.query("SELECT NOW() AS time");
 
     res.json({
       status: "connected",
       database: "PostgreSQL",
       time: result.rows[0].time
     });
-
   } catch (error) {
     console.error("Database health error:", {
       message: error.message,
@@ -121,9 +100,7 @@ app.get("/api/health/db", async (req, res) => {
   }
 });
 
-// =====================================
 // DATABASE SCHEMA INSPECTION
-// =====================================
 
 app.get(
   "/api/health/db-schema",
@@ -150,7 +127,6 @@ app.get(
         columns: columns.rows,
         indexes: indexes.rows
       });
-
     } catch (error) {
       console.error("Schema inspection error:", error.message);
 
@@ -161,9 +137,7 @@ app.get(
   }
 );
 
-// =====================================
 // UNKNOWN API ROUTES
-// =====================================
 
 app.use("/api", (req, res) => {
   res.status(404).json({
@@ -171,9 +145,7 @@ app.use("/api", (req, res) => {
   });
 });
 
-// =====================================
-// PRODUCTION FRONTEND
-// =====================================
+// FRONTEND
 
 const distPath = path.join(__dirname, "..", "dist");
 const indexFile = path.join(distPath, "index.html");
@@ -184,7 +156,6 @@ if (fs.existsSync(indexFile)) {
   app.get("/{*path}", (req, res) => {
     res.sendFile(indexFile);
   });
-
 } else {
   app.get("/", (req, res) => {
     res.status(503).send(
@@ -193,9 +164,7 @@ if (fs.existsSync(indexFile)) {
   });
 }
 
-// =====================================
 // ERROR HANDLER
-// =====================================
 
 app.use((err, req, res, next) => {
   console.error("Server error:", {
@@ -212,26 +181,16 @@ app.use((err, req, res, next) => {
   });
 });
 
-// =====================================
-
-// =====================================
-// START CAMPAIGN WORKER
-// =====================================
+// WORKER START
 
 async function startCampaignWorker() {
   if (workerStarted || shuttingDown) {
     return;
   }
 
-  if (typeof campaignsRouter.startWorker !== "function") {
-    console.error("Campaign worker unavailable: startWorker() is not exported.");
-    return;
-  }
-
   try {
-    await campaignsRouter.startWorker();
+    campaignsRouter.startWorker();
     workerStarted = true;
-    console.log("Campaign worker initialized successfully.");
   } catch (error) {
     workerStarted = false;
 
@@ -242,10 +201,7 @@ async function startCampaignWorker() {
   }
 }
 
-
-// =====================================
-// START HTTP SERVER
-// =====================================
+// HTTP SERVER
 
 const server = app.listen(PORT, "0.0.0.0", async () => {
   console.log(`Wespa API running on port ${PORT}`);
@@ -253,15 +209,12 @@ const server = app.listen(PORT, "0.0.0.0", async () => {
   await startCampaignWorker();
 });
 
-server.on("error", (error) => {
+server.on("error", error => {
   console.error("HTTP server error:", error.message);
   process.exitCode = 1;
 });
 
-
-// =====================================
 // GRACEFUL SHUTDOWN
-// =====================================
 
 function shutdown(signal) {
   if (shutdownPromise) {
@@ -274,20 +227,15 @@ function shutdown(signal) {
 
   shutdownPromise = (async () => {
     try {
-      // Stop accepting new HTTP connections.
       await new Promise((resolve, reject) => {
-        server.close((error) => {
-          if (error) {
-            reject(error);
-          } else {
-            resolve();
-          }
+        server.close(error => {
+          if (error) reject(error);
+          else resolve();
         });
       });
 
       console.log("HTTP server stopped.");
 
-      // Stop campaign processing before closing PostgreSQL.
       if (typeof campaignsRouter.stopWorker === "function") {
         await campaignsRouter.stopWorker();
       }
@@ -296,25 +244,20 @@ function shutdown(signal) {
 
       console.log("Campaign worker stopped.");
 
-      // Close SMTP connections.
       const mailModule = require("./mail");
 
       if (typeof mailModule.closeTransport === "function") {
         mailModule.closeTransport();
       }
 
-      // Close PostgreSQL last.
       await pool.end();
 
       console.log("PostgreSQL connections closed.");
-
       console.log("Wespa shutdown completed.");
 
       process.exitCode = 0;
-
     } catch (error) {
       console.error("Shutdown failure:", error.message);
-
       process.exitCode = 1;
     }
   })();
@@ -322,19 +265,9 @@ function shutdown(signal) {
   return shutdownPromise;
 }
 
-// =====================================
-// PROCESS SIGNALS
-// =====================================
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));
 
-process.on("SIGTERM", () => {
-  shutdown("SIGTERM");
-});
-
-process.on("SIGINT", () => {
-  shutdown("SIGINT");
-});
-
-process.on("unhandledRejection", (reason) => {
+process.on("unhandledRejection", reason => {
   console.error("Unhandled promise rejection:", reason);
 });
-
