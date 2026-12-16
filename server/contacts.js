@@ -6,6 +6,41 @@ const router = express.Router();
 const pool = require("./db");
 
 const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const VALID_CONSENT_STATUSES = ["unknown", "subscribed", "unsubscribed"];
+const MAX_CSV_SIZE = 10 * 1024 * 1024;
+const MAX_CSV_ROWS = 25000;
+
+function normalizeEmail(value) {
+    return typeof value === "string" ? value.trim().toLowerCase() : "";
+}
+
+function validEmail(email) {
+    return (
+        typeof email === "string" &&
+        email.length <= 255 &&
+        emailRegex.test(email)
+    );
+}
+
+function parseConsentDate(value) {
+    if (!value) return null;
+
+    const date = new Date(value);
+
+    if (Number.isNaN(date.getTime())) return null;
+    if (date.getTime() > Date.now()) return null;
+
+    return date.toISOString();
+}
+
+function cleanText(value, maxLength = 255) {
+    if (typeof value !== "string") return null;
+
+    const cleaned = value.trim();
+    if (!cleaned) return null;
+
+    return cleaned.slice(0, maxLength);
+}
 
 // =====================================
 // CSV UPLOAD CONFIGURATION
@@ -14,13 +49,14 @@ const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const upload = multer({
     storage: multer.memoryStorage(),
     limits: {
-        fileSize: 10 * 1024 * 1024,
+        fileSize: MAX_CSV_SIZE,
         files: 1
     },
     fileFilter: (req, file, cb) => {
         if (!file.originalname.toLowerCase().endsWith(".csv")) {
             return cb(new Error("Only CSV files are accepted"));
         }
+
         cb(null, true);
     }
 });
@@ -40,7 +76,7 @@ function csvUpload(req, res, next) {
 }
 
 // =====================================
-// BULK CSV CONTACT IMPORT
+// CSV CONTACT IMPORT
 // =====================================
 
 router.post("/import", csvUpload, async (req, res) => {
@@ -54,9 +90,8 @@ router.post("/import", csvUpload, async (req, res) => {
 
     try {
         records = parse(req.file.buffer, {
-            columns: headers => headers.map(header =>
-                header.trim().toLowerCase()
-            ),
+            columns: headers =>
+                headers.map(header => header.trim().toLowerCase()),
             skip_empty_lines: true,
             trim: true,
             bom: true,
@@ -75,9 +110,9 @@ router.post("/import", csvUpload, async (req, res) => {
         });
     }
 
-    if (records.length > 25000) {
+    if (records.length > MAX_CSV_ROWS) {
         return res.status(400).json({
-            error: "Maximum 25,000 contacts per upload"
+            error: `Maximum ${MAX_CSV_ROWS} contacts per upload`
         });
     }
 
@@ -88,19 +123,9 @@ router.post("/import", csvUpload, async (req, res) => {
 
     records.forEach((record, index) => {
         const row = index + 2;
-        const email = (record.email || "").trim().toLowerCase();
+        const email = normalizeEmail(record.email);
 
-        const firstName = (
-            record.first_name ||
-            record.username ||
-            record.name ||
-            ""
-        ).trim();
-
-        const lastName = (record.last_name || "").trim();
-        const company = (record.company || "").trim();
-
-        if (!email || email.length > 255 || !emailRegex.test(email)) {
+        if (!validEmail(email)) {
             rejected.push({
                 row,
                 email,
@@ -114,13 +139,11 @@ router.post("/import", csvUpload, async (req, res) => {
             return;
         }
 
-        seen.add(email);
-
         const consentStatus = (
             record.consent_status || "unknown"
         ).trim().toLowerCase();
 
-        if (!["unknown", "subscribed", "unsubscribed"].includes(consentStatus)) {
+        if (!VALID_CONSENT_STATUSES.includes(consentStatus)) {
             rejected.push({
                 row,
                 email,
@@ -129,7 +152,7 @@ router.post("/import", csvUpload, async (req, res) => {
             return;
         }
 
-        const consentSource = (record.consent_source || "").trim() || null;
+        const consentSource = cleanText(record.consent_source, 500);
         let consentedAt = null;
 
         if (consentStatus === "subscribed") {
@@ -142,33 +165,38 @@ router.post("/import", csvUpload, async (req, res) => {
                 return;
             }
 
-            const date = new Date(record.consented_at);
+            consentedAt = parseConsentDate(record.consented_at);
 
-            if (Number.isNaN(date.getTime())) {
+            if (!consentedAt) {
                 rejected.push({
                     row,
                     email,
-                    reason: "Invalid consent date"
+                    reason: "Invalid or future consent date"
                 });
                 return;
             }
-
-            consentedAt = date.toISOString();
         }
+
+        seen.add(email);
 
         valid.push({
             email,
-            first_name: firstName || null,
-            last_name: lastName || null,
-            company: company || null,
+            first_name: cleanText(
+                record.first_name || record.username || record.name,
+                150
+            ),
+            last_name: cleanText(record.last_name, 150),
+            company: cleanText(record.company, 255),
             consent_status: consentStatus,
-            consent_source: consentSource,
+            consent_source: consentStatus === "subscribed"
+                ? consentSource
+                : null,
             consented_at: consentedAt
         });
     });
 
-    let imported = 0;
     let client;
+    let imported = 0;
 
     try {
         client = await pool.connect();
@@ -243,40 +271,96 @@ router.post("/import", csvUpload, async (req, res) => {
 
 // =====================================
 // ADD A SINGLE CONTACT
-// First name and email only
+// Consent defaults to unknown.
+// Subscribed requires genuine consent evidence.
 // =====================================
 
 router.post("/", async (req, res) => {
     try {
-        const { first_name, email } = req.body;
+        const {
+            first_name,
+            last_name,
+            company,
+            email,
+            consent_status,
+            consent_source,
+            consented_at
+        } = req.body || {};
 
-        if (
-            typeof first_name !== "string" ||
-            !first_name.trim() ||
-            typeof email !== "string" ||
-            !emailRegex.test(email.trim()) ||
-            email.trim().length > 255
-        ) {
+        const normalizedEmail = normalizeEmail(email);
+        const firstName = cleanText(first_name, 150);
+
+        if (!firstName) {
             return res.status(400).json({
-                error: "First name and valid email are required."
+                error: "First name is required."
             });
+        }
+
+        if (!validEmail(normalizedEmail)) {
+            return res.status(400).json({
+                error: "Please enter a valid email address."
+            });
+        }
+
+        const status = (
+            consent_status || "unknown"
+        ).toString().trim().toLowerCase();
+
+        if (!VALID_CONSENT_STATUSES.includes(status)) {
+            return res.status(400).json({
+                error: "Invalid consent status."
+            });
+        }
+
+        let source = null;
+        let date = null;
+
+        if (status === "subscribed") {
+            source = cleanText(consent_source, 500);
+
+            if (!source || !consented_at) {
+                return res.status(400).json({
+                    error: "To mark a contact subscribed, provide the genuine consent source and date."
+                });
+            }
+
+            date = parseConsentDate(consented_at);
+
+            if (!date) {
+                return res.status(400).json({
+                    error: "Please provide a valid consent date that is not in the future."
+                });
+            }
         }
 
         const result = await pool.query(
             `INSERT INTO contacts
-             (first_name, email)
-             VALUES ($1, $2)
+             (
+                first_name,
+                last_name,
+                company,
+                email,
+                consent_status,
+                consent_source,
+                consented_at
+             )
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
              ON CONFLICT (LOWER(email)) DO NOTHING
              RETURNING *`,
             [
-                first_name.trim(),
-                email.trim().toLowerCase()
+                firstName,
+                cleanText(last_name, 150),
+                cleanText(company, 255),
+                normalizedEmail,
+                status,
+                source,
+                date
             ]
         );
 
         if (!result.rows.length) {
             return res.status(409).json({
-                error: "This email already exists."
+                error: "This email already exists. The existing contact was not changed."
             });
         }
 
@@ -295,37 +379,53 @@ router.post("/", async (req, res) => {
 });
 
 // =====================================
-// LIST CONTACTS
+// LIST CONTACTS WITH PAGINATION
 // =====================================
 
 router.get("/", async (req, res) => {
     try {
-        const page = Math.max(1, parseInt(req.query.page) || 1);
+        const requestedPage = parseInt(req.query.page, 10);
+        const requestedLimit = parseInt(req.query.limit, 10);
 
-        const limit = Math.min(
-            100,
-            Math.max(1, parseInt(req.query.limit) || 25)
-        );
+        const page = Number.isInteger(requestedPage) && requestedPage > 0
+            ? requestedPage
+            : 1;
+
+        const limit = Number.isInteger(requestedLimit) && requestedLimit > 0
+            ? Math.min(100, requestedLimit)
+            : 25;
 
         const offset = (page - 1) * limit;
 
-        const result = await pool.query(
-            `SELECT * FROM contacts
-             ORDER BY created_at DESC
-             LIMIT $1 OFFSET $2`,
-            [limit, offset]
-        );
+        const [contactsResult, countResult] = await Promise.all([
+            pool.query(
+                `SELECT *
+                 FROM contacts
+                 ORDER BY created_at DESC
+                 LIMIT $1 OFFSET $2`,
+                [limit, offset]
+            ),
 
-        res.json({
-            contacts: result.rows,
+            pool.query(
+                `SELECT COUNT(*)::int AS total
+                 FROM contacts`
+            )
+        ]);
+
+        const total = countResult.rows[0].total;
+
+        return res.json({
+            contacts: contactsResult.rows,
             page,
-            limit
+            limit,
+            total,
+            total_pages: Math.ceil(total / limit)
         });
 
     } catch (error) {
         console.error("Contact listing error:", error.message);
 
-        res.status(500).json({
+        return res.status(500).json({
             error: "Could not retrieve contacts"
         });
     }
